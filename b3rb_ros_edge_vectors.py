@@ -38,7 +38,7 @@ upper_bound = np.array([179, 255, BLACK_V_MAX])
 
 # HINT: You can adjust what percentage of the image from the bottom is analyzed.
 # Lower portions are closer to the buggy, while upper portions see further ahead.
-VECTOR_IMAGE_HEIGHT_PERCENTAGE = 0.4
+VECTOR_IMAGE_HEIGHT_PERCENTAGE = 0.33
 VECTOR_MAGNITUDE_MINIMUM = 2.25
 
 # Raise it if real (slightly thicker, close-up) line segments

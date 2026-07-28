@@ -50,7 +50,7 @@ class ObjectRecognizer(Node):
 
         self.model = YOLO(model_path)
         self.get_logger().info(f"Loaded YOLO model from {model_path}")
-        self.get_logger().info(f"Class names: {self.model.names}")  # NEW sanity check
+        self.get_logger().info(f"Class names: {self.model.names}")
 
         self.last_published_label = None
 
@@ -58,10 +58,10 @@ class ObjectRecognizer(Node):
 
     def camera_image_callback(self, message):
         """Processes incoming camera frames to classify traffic signs."""
-        # Convert compressed image message to OpenCV format -- UNCHANGED from original.
+        # Convert compressed image message to OpenCV format
         np_arr = np.frombuffer(message.data, np.uint8)
         image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-        if image is None:  # NEW: small safety check, original didn't guard against a bad decode
+        if image is None:
             return
 
         sign_detected = self.classify_sign(image)
@@ -74,7 +74,7 @@ class ObjectRecognizer(Node):
             self.get_logger().info(f"Detected Sign Board: {sign_detected}")
             self.last_published_label = sign_detected
         elif sign_detected is None:
-            # NEW: reset tracking so the next real detection (even if it's
+            # Reset tracking so the next real detection (even if it's
             # the same label as before) gets published again.
             self.last_published_label = None
 

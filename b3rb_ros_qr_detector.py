@@ -13,8 +13,7 @@
 # limitations under the License.
 
 """
-b3rb_ros_qr_detection V2
-=============================================================================
+b3rb_ros_qr_detection
 - Grayscale + histogram equalization preprocessing
 - Minimum QR pixel-size gate (avoids publishing far-away, unreliable reads)
 - Debounce (only publishes when the decoded payload changes)
@@ -34,8 +33,6 @@ except ImportError:
     pyzbar = None
 
 # Minimum QR bounding-box side length (in pixels) to trust a detection.
-# Tune this empirically: watch rqt_image_view while driving toward a sign,
-# note how big the QR looks right before you want to start trusting reads.
 MIN_QR_SIDE_PX = 40
 
 
@@ -105,10 +102,10 @@ class QRDetector(Node):
                 if side >= MIN_QR_SIDE_PX:
                     return data
                 else:
-                    self.get_logger().debug(
+                    self.get_logger().info(
                         f"QR too small ({side:.0f}px < {MIN_QR_SIDE_PX}px), ignoring")
         except Exception as e:
-            self.get_logger().debug(f"OpenCV QR Detection failed: {e}")
+            self.get_logger().info(f"OpenCV QR Detection failed: {e}")
 
         # --- Method 2: Pyzbar fallback ---
         if pyzbar is not None:

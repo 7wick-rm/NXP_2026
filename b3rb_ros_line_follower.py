@@ -44,9 +44,6 @@ BUILDING_TO_LETTER = {v: k for k, v in LETTER_TO_BUILDING.items()}
 # arrives wrapped like "{LOC: PATIENT_1}" instead of a bare "PATIENT_1".
 BUILDING_ID_PATTERN = re.compile(r'(FAKE_HOSPITAL_\d|HOSPITAL_\d|PATIENT_\d)')
 
-# Heuristic distance (m) used to guess "we've pulled into the parking bay /
-# hit the far wall" for the bonus task. This is track-geometry dependent —
-# retune once you can see the real parking zone in the Regional Finale world.
 PARKING_STOP_DISTANCE = 0.5
 
 # After a sign matching our target is seen, keep the virtual-center turn nudge
@@ -60,9 +57,13 @@ TURN_NUDGE_PIXELS = 200.0
 # Once vectors are lost (vector_count == 0) and we know which way to turn,
 # keep driving straight for this many seconds BEFORE starting the sign-
 # directed swing.
-PRE_TURN_ADVANCE_SEC = 0.0
+PRE_TURN_ADVANCE_SEC = 1
 
-# ------------------ Smart Lane-Width Estimation ------------------
+# ------------------ Lane-Width Estimation ------------------
+# We keep a short rolling history of measurements and
+# use whichever value the width has actually SAT AT for the longest --
+# a brief blip stays a small minority in the window and gets outvoted.
+#
 # How far back (in seconds) to remember width measurements.
 LANE_WIDTH_HISTORY_WINDOW_SEC = 4.0
 # Two measurements within this many pixels of each other count as "the same"
@@ -72,13 +73,17 @@ LANE_WIDTH_HISTORY_WINDOW_SEC = 4.0
 LANE_WIDTH_BIN_PX = 8.0
 # Hard cap on stored samples regardless of time, just so a runaway frame
 # rate can't grow this unbounded.
-LANE_WIDTH_HISTORY_MAXLEN = 300
+LANE_WIDTH_HISTORY_MAXLEN = 200
 
-# ------------------ QR Scan Pause ------------------
-# After a QR is successfully acted on, hold still for this many 10Hz control
-# ticks (~1s) -- a small, deliberate "scan" pause mirroring the README's
-# "brief validation delay", and it keeps the buggy from drifting off mid-read.
-QR_SCAN_PAUSE_TICKS = 10
+# ------------------ Protocol-Driven Stopping ------------------
+# Mission states where the buggy sits completely still because it's waiting
+# on a specific message from the server.
+STOPPED_MISSION_STATES = {
+    'AWAIT_HOSPITAL_ASSIGNMENT',  # just reported a patient -- waiting for the hospital name
+    'AWAIT_NEXT_PATIENT',         # just confirmed a hospital -- waiting for the next patient name
+    'AWAIT_PARKING_GO',           # just confirmed the 3rd/final hospital -- waiting for its ack before parking
+    'PARKED',                     # server confirmed we're parked correctly -- mission over
+}
 
 # CONFIGURATION:
 # The buggy is driven in manual mode by publishing standard controller Joy messages to /cerebri/in/joy.
@@ -156,17 +161,17 @@ class LineFollower(Node):
         self.destination_directions={}
         self.junction_direction=0.0
 
-        # State variables (You can add your own state flags / state machines here)
-        self.obstacle_detected = False # Initialize the FGM state flag to prevent the timer from crashing on startup
-        self.avoidance_turn = 0.0 # Initialize the FGM steering variable so it has a default float value
+        # State variables
+        self.obstacle_detected = False
+        self.avoidance_turn = 0.0
 
         # ------------------ PID Lane-Centering State ------------------
         self.last_time = None       # WAIT to start the clock until the first vector message arrives
         self.prev_error = 0.0
         self.integral_error = 0.0
         self.assumed_lane_width = 400.0
-        self.lane_width_history = deque(maxlen=LANE_WIDTH_HISTORY_MAXLEN)  # (timestamp, width) samples -- see _update_assumed_lane_width
-        self.no_vector_since = None  # timestamp of when vector_count last dropped to 0 (see PRE_TURN_ADVANCE_SEC)
+        self.lane_width_history = deque(maxlen=LANE_WIDTH_HISTORY_MAXLEN)  # (timestamp, width) samples
+        self.no_vector_since = None  # timestamp of when vector_count last dropped to 0
 
         # PID constants
         self.Kp = 0.004
@@ -174,16 +179,11 @@ class LineFollower(Node):
         self.Kd = 0.001
 
         # ------------------ Mission State Machine ------------------
-        # mission_state walks through: SEARCH_PATIENT -> AWAIT_HOSPITAL_ASSIGNMENT
-        #   -> SEARCH_HOSPITAL -> (loop back to SEARCH_PATIENT) -> MISSION_COMPLETE -> PARKED
         self.mission_state = 'SEARCH_PATIENT'
 
         self.delivered_patients = set()      # e.g. {'PATIENT_1', 'PATIENT_2'}
-        # Default order to attempt patients in. There's no sensor telling you in
-        # advance which patient building is nearest, so this is a fixed search
-        # order you can reorder/tune once you know the Regional Finale layout.
-        self.patient_search_order = ['B', 'A', 'C']
-        self.current_patient_letter = self.patient_search_order[0]
+        
+        self.current_patient_letter = 'A'
         self.current_patient_id = None       # set once we actually scan its QR
 
         self.current_hospital_letter = None  # sign letter (X/Y/Z) for the assigned hospital
@@ -195,9 +195,6 @@ class LineFollower(Node):
 
         # ------------------ Sign-Directed Turning State ------------------
         self.state_direction = 0.0  # +1.0 = swing left, -1.0 = swing right, 0.0 = go straight
-
-        # ------------------ QR Scan-Pause State ------------------
-        self.qr_scan_pause_ticks = 0        # counted down in publish_drive_commands
 
         # Bonus parking task.
         self.parked_message_sent = False
@@ -211,27 +208,19 @@ class LineFollower(Node):
         msg = Joy() # Initialize Joy message
         msg.buttons = [1, 0, 0, 0, 0, 0, 0, 1] # Set manual override array
 
-        # Highest priority: once we've told the server we're PARKED, stay put.
-        if self.mission_state == 'PARKED':
+        # Highest priority: while parked, or while sitting still waiting on the server's next message, stay put
+        if self.mission_state in STOPPED_MISSION_STATES:
             msg.axes = [0.0, 0.0, 0.0, 0.0]
             self.publisher_joy.publish(msg)
             return
 
-        # Second priority: brief deliberate stop right after successfully
-        # acting on a close-range QR read (see QR_SCAN_PAUSE_TICKS).
-        if self.qr_scan_pause_ticks > 0:
-            self.qr_scan_pause_ticks -= 1
-            msg.axes = [0.0, 0.0, 0.0, 0.0]
-            self.publisher_joy.publish(msg)
-            return
-
-        if self.obstacle_detected: # If FGM is actively dodging -- safety beats everything else
-            final_turn = self.avoidance_turn + self.target_turn # Fuse FGM steering and lane-keeping steering
-            clamped_turn = max(min(final_turn, TURN_MAX), TURN_MIN) # Clamp physical limits
-            msg.axes = [0.0, 0.2, 0.0, clamped_turn] # Send slow speed and fused steering
+        if self.obstacle_detected:
+            final_turn = self.avoidance_turn + self.target_turn
+            clamped_turn = max(min(final_turn, TURN_MAX), TURN_MIN)
+            msg.axes = [0.0, 0.2, 0.0, clamped_turn]
         else: # If cruising normally
-            clamped_turn = max(min(self.target_turn, TURN_MAX), TURN_MIN) # Clamp steering to safe operational bounds
-            msg.axes = [0.0, self.target_speed, 0.0, clamped_turn] # Send base speed and clamped steering
+            clamped_turn = max(min(self.target_turn, TURN_MAX), TURN_MIN)
+            msg.axes = [0.0, self.target_speed, 0.0, clamped_turn]
 
         self.publisher_joy.publish(msg) # Publish to Cerebri
 
@@ -247,8 +236,6 @@ class LineFollower(Node):
         Called the moment a sign board matching our current target is seen.
         Sets state_direction
         """
-        # object_recognizer's model can also emit 'UP' for an upward arrow --
-        # treat that the same as STRAIGHT.
         if direction == 'UP':
             direction = 'STRAIGHT'
 
@@ -271,7 +258,9 @@ class LineFollower(Node):
         """
         Picks the direction for one letter out of object_recognizer's
         comma-joined multi-panel string (e.g. "A_left,B_up,C_left" ->
-        "LEFT" for target_letter='A').
+        "LEFT" for target_letter='A'). Mirrors object_recognizer's own
+        get_direction_for_destination() helper -- reimplemented here since
+        it lives in a separate ROS node/process and isn't directly callable.
         Returns None if that letter wasn't seen in the latest frame.
         """
         if not combined_detections or not target_letter:
@@ -347,8 +336,6 @@ class LineFollower(Node):
             # Use the middle of the line for "lookahead" centering
             center_x = (bottom_x + top_x) / 2.0
 
-            self.get_logger().info(f"Current lane width: {self.assumed_lane_width}")
-
             # 2. Check the lean of the line to perfectly identify it
             if top_x > bottom_x:
                 # The line leans right, so it MUST be the LEFT boundary
@@ -388,71 +375,65 @@ class LineFollower(Node):
         if dt <= 0.0:
             dt = 0.01  # Prevent division by zero on the very first frame
 
-        # 3. Proportional Term
         p_term = self.Kp * error
 
-        # 4. Integral Term (with Anti-Windup)
         self.integral_error += (error * dt)
 
-        # Limit the integral accumulator
         max_integral = 5000.0
         self.integral_error = max(min(self.integral_error, max_integral), -max_integral)
 
         i_term = self.Ki * self.integral_error
 
-        # 5. Derivative Term
         derivative = (error - self.prev_error) / dt
         d_term = self.Kd * derivative
 
-        # 6. Compute Total Steering
         raw_steering = p_term + i_term + d_term
 
         # --- UPDATE STATES AND APPLY ---
-
         # Save current state for the next frame
         self.prev_error = error
         self.last_time = current_time
 
-        # Apply limits bounds [-1.0, 1.0] and UPDATE THE VARIABLE!
+        # Apply limits bounds [-1.0, 1.0] and UPDATE THE VARIABLE
         self.target_turn = float(max(min(raw_steering, TURN_MAX), TURN_MIN))
 
-    def lidar_callback(self, message): # Callback for processing point cloud ranges
-        ranges = list(message.ranges) # Convert the LiDAR tuple to a list
-        num_readings = len(ranges) # Get total point count
+    def lidar_callback(self, message):
+        ranges = list(message.ranges)
+        num_readings = len(ranges)
 
-        front_left = ranges[0 : int(num_readings/4)] # Extract left-front sector
-        front_right = ranges[int(num_readings * 3/4) : num_readings] # Extract right-front sector
-        front_sector = front_right + front_left # Combine into forward sector
+        front_left = ranges[0 : int(num_readings/4)]
+        front_right = ranges[int(num_readings * 3/4) : num_readings]
+        front_sector = front_right + front_left
         
-        max_range = 3.0 # Set max usable range
-        for i in range(len(front_sector)): # Loop through the forward points
-            if front_sector[i] > max_range or math.isinf(front_sector[i]): # Cap infinite or out-of-bound readings
-                front_sector[i] = max_range # Set to max range
+        max_range = 3.0 
+        for i in range(len(front_sector)):
+            if front_sector[i] > max_range or math.isinf(front_sector[i]):
+                front_sector[i] = max_range
                 
-        min_dist = min(front_sector) # Find distance to closest obstacle
-        min_index = front_sector.index(min_dist) # Find array index of closest obstacle
+        min_dist = min(front_sector)
+        min_index = front_sector.index(min_dist)
         
-        bubble_radius = 20 # Define safety bubble size
-        start_index = max(0, min_index - bubble_radius) # Determine bubble start
-        end_index = min(len(front_sector), min_index + bubble_radius) # Determine bubble end
-        for i in range(start_index, end_index): # Loop through bubble region
-            front_sector[i] = 0.0 # Set reading to 0.0 (impassable)
+        bubble_radius = 20
+        start_index = max(0, min_index - bubble_radius)
+        end_index = min(len(front_sector), min_index + bubble_radius)
+        for i in range(start_index, end_index):
+            front_sector[i] = 0.0
             
-        current_start = -1 # Track start of current gap
-        max_start = 0 # Track start of biggest gap
-        max_size = 0 # Track size of biggest gap
-        current_size = 0 # Track size of current gap
+        current_start = -1
+        max_start = 0
+        max_size = 0 
+        current_size = 0
         
-        for i in range(len(front_sector)): # Loop to find the widest clear gap
-            if front_sector[i] > 0.1: # If path is clear
-                if current_size == 0: # If this is a new gap
-                    current_start = i # Set start index
-                current_size += 1 # Increase size
-            else: # If path is blocked
-                if current_size > max_size: # If current gap is the largest
-                    max_size = current_size # Update max size
-                    max_start = current_start # Update max start index
-                current_size = 0 # Reset size for next gap
+        for i in range(len(front_sector)):
+            if front_sector[i] > 0.1:
+                if current_size == 0: 
+                    current_start = i 
+                current_size += 1 
+            else: 
+                if current_size > max_size: 
+                    max_size = current_size 
+                    max_start = current_start 
+                current_size = 0
                 
         # if min_dist < 1.0: # If obstacle is critically close
         #     self.obstacle_detected = True # Flag obstacle presence
@@ -464,11 +445,6 @@ class LineFollower(Node):
         #     self.avoidance_turn = 0.0 # Reset avoidance steering
 
         # -------------------------- Parking Detection -------------------------
-        # Heuristic only: once all 3 patients are delivered, assume that pulling
-        # up close to something in front of us means we've entered the parking
-        # bay. This is a placeholder -- retune PARKING_STOP_DISTANCE (or replace
-        # this entirely with a better cue, e.g. a dedicated parking marker/QR)
-        # once you can see the real parking zone geometry.
         if self.mission_state == 'MISSION_COMPLETE' and not self.parked_message_sent:
             if min_dist < PARKING_STOP_DISTANCE:
                 self.rover_move_manual_mode(0.0, 0.0)
@@ -487,8 +463,7 @@ class LineFollower(Node):
     def extract_building_id(self, raw_text):
         """
         Pulls a known building ID (PATIENT_n / HOSPITAL_n / FAKE_HOSPITAL_n) out of
-        a raw string. Handles both a bare "PATIENT_1" and a wrapped
-        "{LOC: PATIENT_1}" style payload, since the README shows both forms.
+        a raw string. Handles both a bare "PATIENT_1" and a wrapped "{LOC: PATIENT_1}" style payload.
         Returns None if nothing recognizable is found.
         """
         if not raw_text:
@@ -514,33 +489,35 @@ class LineFollower(Node):
         self.get_logger().info(
             f"Sent to Server: uid={server_msg.uid} ack={server_msg.ack} msg='{text_msg}'")
 
-    def _select_next_patient(self):
-        """Advances current_patient_letter to the next not-yet-delivered patient."""
-        for letter in self.patient_search_order:
-            if LETTER_TO_BUILDING[letter] not in self.delivered_patients:
-                self.current_patient_letter = letter
-                return
-        self.current_patient_letter = None  # all delivered
-
     # ------------------ Callback Implementations ------------------
 
     def server_communication_callback(self, message):
         """
         Receives coordination commands from the server.
 
-        Per ServerCommunicationGuide.md, every packet is either:
+        Every packet is either:
         - an ACK from the server (message.ack == 1) confirming something WE sent
-          earlier -- no reply needed, just note it.
+          earlier -- no reply needed, just note it. The one exception is
+          AWAIT_PARKING_GO: after the 3rd/final hospital, the server has no
+          further patient to assign, so its ack IS the signal to go park.
         - a fresh data packet from the server (message.ack == 0) -- we MUST send
           back an ack=1 packet with the SAME uid immediately, or after 5 retries
-          the server gives up and ends the run as "Connection Lost".
+          the server gives up and ends the run as "Connection Lost". This is
+          also the actual "next destination" message the guide describes --
+          the buggy stays stopped (see STOPPED_MISSION_STATES) until this
+          arrives, then resumes driving toward whatever it names.
         """
         if message.dest != 1:
             return  # If not addressed to the Buggy, then just ignore
 
         if message.ack == 1:
-            # This just confirms the server received something we sent
+            # This just confirms the server received something we sent.
             self.get_logger().info(f"Server ACKed our uid={message.uid}")
+            if self.mission_state == 'AWAIT_PARKING_GO':
+                # Final hospital confirmed and acked -- no more patients left
+                # for the server to assign, so this ack is what releases us.
+                self.mission_state = 'MISSION_COMPLETE'
+                self.get_logger().info("Final delivery acknowledged -- heading for bonus parking.")
             return
 
         # Fresh data from the server: ack it right away, then act on the payload.
@@ -554,7 +531,16 @@ class LineFollower(Node):
                 self.current_hospital_letter = BUILDING_TO_LETTER.get(hospital_id)
                 self.mission_state = 'SEARCH_HOSPITAL'
                 self.get_logger().info(
-                    f"Assigned hospital: {hospital_id} (follow sign '{self.current_hospital_letter}')")
+                    f"Assigned hospital: {hospital_id} -- resuming, following sign '{self.current_hospital_letter}'")
+
+        elif self.mission_state == 'AWAIT_NEXT_PATIENT':
+            patient_id = self.extract_building_id(message.msg)
+            if patient_id and patient_id.startswith('PATIENT_'):
+                self.current_patient_letter = BUILDING_TO_LETTER.get(patient_id)
+                self.current_patient_id = None  # fresh target -- haven't found its QR yet
+                self.mission_state = 'SEARCH_PATIENT'
+                self.get_logger().info(
+                    f"Assigned next patient: {patient_id} -- resuming, following sign '{self.current_patient_letter}'")
 
         elif self.mission_state == 'MISSION_COMPLETE':
             # Server's reply to our "PARKED" message is either "OK" or "INVALID"
@@ -576,36 +562,37 @@ class LineFollower(Node):
     def _handle_building_detection(self, building_id):
         """
         Behavior depends on mission_state:
-        - SEARCH_PATIENT: if this is a not-yet-delivered patient, report it to
-          the server and wait for a hospital assignment.
-        - SEARCH_HOSPITAL: if it matches our assigned hospital, confirm
-          delivery. If it's a fake hospital or the wrong real hospital, do
-          nothing (reporting there is a scoring penalty) -- just keep driving.
+        - SEARCH_PATIENT: if this is a not-yet-delivered patient, stop, report
+          it to the server, and wait (see STOPPED_MISSION_STATES) for the
+          server to name a hospital.
+        - SEARCH_HOSPITAL: if it matches our assigned hospital, stop and
+          confirm delivery, then wait for the server's next instruction (the
+          next patient, or -- on the 3rd delivery -- just its ack before we
+          head to parking). If it's a fake hospital or the wrong real
+          hospital, do nothing (reporting there is a scoring penalty) -- just
+          keep driving.
         """
         if self.mission_state == 'SEARCH_PATIENT':
             if building_id.startswith('PATIENT_') and building_id not in self.delivered_patients:
                 self.current_patient_id = building_id
                 self.get_logger().info(f"Reporting patient {building_id} to server.")
                 self.send_server_message(building_id)
-                self.mission_state = 'AWAIT_HOSPITAL_ASSIGNMENT'
-                self.qr_scan_pause_ticks = QR_SCAN_PAUSE_TICKS
+                self.mission_state = 'AWAIT_HOSPITAL_ASSIGNMENT'  # stop and wait -- see STOPPED_MISSION_STATES
 
         elif self.mission_state == 'SEARCH_HOSPITAL':
             if building_id == self.assigned_hospital_id:
                 self.get_logger().info(f"Confirmed correct hospital: {building_id}")
                 self.send_server_message(building_id)
-                self.qr_scan_pause_ticks = QR_SCAN_PAUSE_TICKS
                 self.delivered_patients.add(self.current_patient_id)
                 self.current_patient_id = None
                 self.assigned_hospital_id = None
                 self.current_hospital_letter = None
 
                 if len(self.delivered_patients) >= 3:
-                    self.mission_state = 'MISSION_COMPLETE'
-                    self.get_logger().info("All 3 patients delivered! Heading for bonus parking.")
+                    self.mission_state = 'AWAIT_PARKING_GO'  # stop -- wait for this message's ack, then park
+                    self.get_logger().info("All 3 patients delivered! Waiting for final acknowledgement before parking.")
                 else:
-                    self.mission_state = 'SEARCH_PATIENT'
-                    self._select_next_patient()
+                    self.mission_state = 'AWAIT_NEXT_PATIENT'  # stop and wait -- see STOPPED_MISSION_STATES
             elif building_id.startswith('FAKE_HOSPITAL'):
                 self.get_logger().warn(f"Ignoring fake hospital {building_id} -- not reporting it.")
             else:
