@@ -1,0 +1,655 @@
+# Copyright 2024-2026 NXP
+# Copyright 2016 Open Source Robotics Foundation, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import rclpy
+from rclpy.node import Node
+import time
+import re
+import math
+from collections import deque
+from sensor_msgs.msg import Joy, LaserScan
+from std_msgs.msg import String, Bool
+from synapse_msgs.msg import EdgeVectors, ServerCommunication
+
+QOS_PROFILE_DEFAULT = 10
+PI = math.pi
+
+# Control bounds
+SPEED_MIN = 0.0
+SPEED_MAX = 1.0
+TURN_MIN = -1.0
+TURN_MAX = 1.0
+
+# ------------------ Mission Constants ------------------
+# Sign board letter <-> building ID, straight from the README's "Sign to Building Map" table.
+LETTER_TO_BUILDING = {
+    'A': 'PATIENT_1', 'B': 'PATIENT_2', 'C': 'PATIENT_3',
+    'X': 'HOSPITAL_1', 'Y': 'HOSPITAL_2', 'Z': 'HOSPITAL_3',
+}
+BUILDING_TO_LETTER = {v: k for k, v in LETTER_TO_BUILDING.items()}
+
+# Regex to pull a known building ID out of a raw QR/server string, in case it
+# arrives wrapped like "{LOC: PATIENT_1}" instead of a bare "PATIENT_1".
+BUILDING_ID_PATTERN = re.compile(r'(FAKE_HOSPITAL_\d|HOSPITAL_\d|PATIENT_\d)')
+
+# Heuristic distance (m) used to guess "we've pulled into the parking bay /
+# hit the far wall" for the bonus task. This is track-geometry dependent —
+# retune once you can see the real parking zone in the Regional Finale world.
+PARKING_STOP_DISTANCE = 0.5
+
+# After a sign matching our target is seen, keep the virtual-center turn nudge
+# (in edge_vectors_callback) active for this many seconds before auto-closing.
+TURN_WINDOW_DURATION_SEC = 10.0
+
+# How many pixels to offset target_center_x by, in edge_vectors_callback,
+# while a sign-directed turn window is open.
+TURN_NUDGE_PIXELS = 200.0
+
+# Once vectors are lost (vector_count == 0) and we know which way to turn,
+# keep driving straight for this many seconds BEFORE starting the sign-
+# directed swing.
+PRE_TURN_ADVANCE_SEC = 0.0
+
+# ------------------ Smart Lane-Width Estimation ------------------
+# How far back (in seconds) to remember width measurements.
+LANE_WIDTH_HISTORY_WINDOW_SEC = 4.0
+# Two measurements within this many pixels of each other count as "the same"
+# reading when looking for the most common (mode) value. Smaller = stricter
+# grouping (more sensitive to small genuine changes); larger = more tolerant
+# of noise, but slower to notice a real width change (e.g. perspective shift).
+LANE_WIDTH_BIN_PX = 8.0
+# Hard cap on stored samples regardless of time, just so a runaway frame
+# rate can't grow this unbounded.
+LANE_WIDTH_HISTORY_MAXLEN = 300
+
+# ------------------ QR Scan Pause ------------------
+# After a QR is successfully acted on, hold still for this many 10Hz control
+# ticks (~1s) -- a small, deliberate "scan" pause mirroring the README's
+# "brief validation delay", and it keeps the buggy from drifting off mid-read.
+QR_SCAN_PAUSE_TICKS = 10
+
+# CONFIGURATION:
+# The buggy is driven in manual mode by publishing standard controller Joy messages to /cerebri/in/joy.
+# The layout is: msg.axes = [0.0, speed, 0.0, turn]
+# - speed: positive for forward, negative for reverse. Range: [-1.0, 1.0]
+# - turn: positive for left steer, negative for right steer. Range: [-1.0, 1.0]
+# msg.buttons = [1, 0, 0, 0, 0, 0, 0, 1] (Keep buttons set to this pattern for manual override mode)
+
+class LineFollower(Node):
+    """
+    Core controller Node for the B3RB buggy.
+    By default, it publishes a safe drive-straight command on a timer loop.
+    Implement logic inside the callbacks to steer, dodge obstacles, detect destinations,
+    communicate with the server, and park.
+    """
+    def __init__(self):
+        super().__init__('line_follower')
+
+        # ------------------ Subscriptions ------------------
+        
+        # 1. Lane Edge Vectors (from edge_vectors_publisher)
+        self.subscription_vectors = self.create_subscription(
+            EdgeVectors,
+            '/edge_vectors',
+            self.edge_vectors_callback,
+            QOS_PROFILE_DEFAULT)
+
+        # 2. LIDAR Obstacle Scanner
+        self.subscription_lidar = self.create_subscription(
+            LaserScan,
+            '/scan',
+            self.lidar_callback,
+            QOS_PROFILE_DEFAULT)
+
+        # 3. Server Communication Feedback Loop
+        self.subscription_server = self.create_subscription(
+            ServerCommunication,
+            '/ServerCommunication',
+            self.server_communication_callback,
+            QOS_PROFILE_DEFAULT)
+
+        # 4. QR Code Detections (from qr_detector)
+        self.subscription_qr = self.create_subscription(
+            String,
+            '/qr_detection',
+            self.qr_detection_callback,
+            QOS_PROFILE_DEFAULT)
+
+        # 5. Sign Board Detections (from object_recognizer)
+        self.subscription_signs = self.create_subscription(
+            String,
+            '/sign_board_detection',
+            self.sign_board_callback,
+            QOS_PROFILE_DEFAULT)
+        
+        # ------------------ Publishers ------------------
+        
+        # Publisher to drive/steer the buggy
+        self.publisher_joy = self.create_publisher(
+            Joy,
+            '/cerebri/in/joy',
+            QOS_PROFILE_DEFAULT)
+
+        # Publisher to send messages to the Server
+        self.publisher_server = self.create_publisher(
+            ServerCommunication,
+            '/ServerCommunication',
+            QOS_PROFILE_DEFAULT)
+
+        # ------------------ State Variables & Timer ------------------
+        
+        # Default controls: drive straight slowly
+        self.target_speed = 0.5
+        self.target_turn = 0.0
+        self.destination_directions={}
+        self.junction_direction=0.0
+
+        # State variables (You can add your own state flags / state machines here)
+        self.obstacle_detected = False # Initialize the FGM state flag to prevent the timer from crashing on startup
+        self.avoidance_turn = 0.0 # Initialize the FGM steering variable so it has a default float value
+
+        # ------------------ PID Lane-Centering State ------------------
+        self.last_time = None       # WAIT to start the clock until the first vector message arrives
+        self.prev_error = 0.0
+        self.integral_error = 0.0
+        self.assumed_lane_width = 400.0
+        self.lane_width_history = deque(maxlen=LANE_WIDTH_HISTORY_MAXLEN)  # (timestamp, width) samples -- see _update_assumed_lane_width
+        self.no_vector_since = None  # timestamp of when vector_count last dropped to 0 (see PRE_TURN_ADVANCE_SEC)
+
+        # PID constants
+        self.Kp = 0.004
+        self.Ki = 0.0
+        self.Kd = 0.001
+
+        # ------------------ Mission State Machine ------------------
+        # mission_state walks through: SEARCH_PATIENT -> AWAIT_HOSPITAL_ASSIGNMENT
+        #   -> SEARCH_HOSPITAL -> (loop back to SEARCH_PATIENT) -> MISSION_COMPLETE -> PARKED
+        self.mission_state = 'SEARCH_PATIENT'
+
+        self.delivered_patients = set()      # e.g. {'PATIENT_1', 'PATIENT_2'}
+        # Default order to attempt patients in. There's no sensor telling you in
+        # advance which patient building is nearest, so this is a fixed search
+        # order you can reorder/tune once you know the Regional Finale layout.
+        self.patient_search_order = ['B', 'A', 'C']
+        self.current_patient_letter = self.patient_search_order[0]
+        self.current_patient_id = None       # set once we actually scan its QR
+
+        self.current_hospital_letter = None  # sign letter (X/Y/Z) for the assigned hospital
+        self.assigned_hospital_id = None      # e.g. 'HOSPITAL_2', filled in by the server
+
+        # Rolling message-ID counter for OUR side of the protocol (0-255, wraps).
+        # The server keeps its own independent counter -- see ServerCommunicationGuide.md.
+        self.own_uid_counter = 0
+
+        # ------------------ Sign-Directed Turning State ------------------
+        self.state_direction = 0.0  # +1.0 = swing left, -1.0 = swing right, 0.0 = go straight
+
+        # ------------------ QR Scan-Pause State ------------------
+        self.qr_scan_pause_ticks = 0        # counted down in publish_drive_commands
+
+        # Bonus parking task.
+        self.parked_message_sent = False
+
+        # Timer to publish drive commands at 10Hz
+        self.control_timer = self.create_timer(0.1, self.publish_drive_commands)
+
+        self.get_logger().info("Line Follower controller initialized")
+
+    def publish_drive_commands(self): # Timer callback for joystick commands
+        msg = Joy() # Initialize Joy message
+        msg.buttons = [1, 0, 0, 0, 0, 0, 0, 1] # Set manual override array
+
+        # Highest priority: once we've told the server we're PARKED, stay put.
+        if self.mission_state == 'PARKED':
+            msg.axes = [0.0, 0.0, 0.0, 0.0]
+            self.publisher_joy.publish(msg)
+            return
+
+        # Second priority: brief deliberate stop right after successfully
+        # acting on a close-range QR read (see QR_SCAN_PAUSE_TICKS).
+        if self.qr_scan_pause_ticks > 0:
+            self.qr_scan_pause_ticks -= 1
+            msg.axes = [0.0, 0.0, 0.0, 0.0]
+            self.publisher_joy.publish(msg)
+            return
+
+        if self.obstacle_detected: # If FGM is actively dodging -- safety beats everything else
+            final_turn = self.avoidance_turn + self.target_turn # Fuse FGM steering and lane-keeping steering
+            clamped_turn = max(min(final_turn, TURN_MAX), TURN_MIN) # Clamp physical limits
+            msg.axes = [0.0, 0.2, 0.0, clamped_turn] # Send slow speed and fused steering
+        else: # If cruising normally
+            clamped_turn = max(min(self.target_turn, TURN_MAX), TURN_MIN) # Clamp steering to safe operational bounds
+            msg.axes = [0.0, self.target_speed, 0.0, clamped_turn] # Send base speed and clamped steering
+
+        self.publisher_joy.publish(msg) # Publish to Cerebri
+
+    def rover_move_manual_mode(self, speed, turn):
+        """Helper to immediately set control speed and steering angle."""
+        self.target_speed = float(max(min(speed, SPEED_MAX), -SPEED_MAX))
+        self.target_turn = float(max(min(turn, TURN_MAX), -TURN_MAX))
+
+    # ------------------ Callback Implementations ------------------
+
+    def _open_turn_window(self, direction, target_letter):
+        """
+        Called the moment a sign board matching our current target is seen.
+        Sets state_direction
+        """
+        # object_recognizer's model can also emit 'UP' for an upward arrow --
+        # treat that the same as STRAIGHT.
+        if direction == 'UP':
+            direction = 'STRAIGHT'
+
+        if direction == 'LEFT':
+            self.state_direction = 1.0
+        elif direction == 'RIGHT':
+            self.state_direction = -1.0
+        elif direction == 'STRAIGHT':
+            self.state_direction = 0.0
+        else:
+            return  # unrecognized direction label -- don't open a window for it
+
+        if target_letter is not None:
+            self.destination_directions[target_letter] = self.state_direction
+
+        self.get_logger().info(f"{self.destination_directions}")
+
+
+    def _direction_for_letter(self, combined_detections, target_letter):
+        """
+        Picks the direction for one letter out of object_recognizer's
+        comma-joined multi-panel string (e.g. "A_left,B_up,C_left" ->
+        "LEFT" for target_letter='A').
+        Returns None if that letter wasn't seen in the latest frame.
+        """
+        if not combined_detections or not target_letter:
+            return None
+        for pair in combined_detections.split(','):
+            parts = pair.split('_', 1)
+            if len(parts) != 2:
+                continue
+            letter, direction = parts
+            if letter.strip().upper() == target_letter.upper():
+                return direction.strip().upper()
+        return None
+
+    def _update_assumed_lane_width(self, measured_width):
+        """
+        Updates self.assumed_lane_width from a fresh two-line measurement,
+        using recent history instead of trusting the single new sample
+        outright -- see the LANE_WIDTH_* constants for the reasoning.
+
+        Method: bucket every measurement from the last
+        LANE_WIDTH_HISTORY_WINDOW_SEC seconds into bins LANE_WIDTH_BIN_PX
+        pixels wide, find the bin with the most samples (the width the
+        buggy has actually been reading for the longest -- a brief
+        obstacle-caused blip stays a small minority and loses), then average
+        the raw (unbucketed) values inside just that winning bin. The mode
+        picks out the stable plateau; averaging within it smooths ordinary
+        frame-to-frame jitter without being dragged by the blip.
+        """
+        now = time.time()
+        self.lane_width_history.append((now, measured_width))
+
+        # Drop anything older than the history window.
+        cutoff = now - LANE_WIDTH_HISTORY_WINDOW_SEC
+        while self.lane_width_history and self.lane_width_history[0][0] < cutoff:
+            self.lane_width_history.popleft()
+
+        # Group recent samples into bins and track the raw values in each.
+        bins = {}
+        for _, width in self.lane_width_history:
+            bin_key = round(width / LANE_WIDTH_BIN_PX)
+            bins.setdefault(bin_key, []).append(width)
+
+        # Pick the most-populated bin (the longest-held width) and average
+        # just its raw values for a precise, de-jittered estimate.
+        mode_bin_values = max(bins.values(), key=len)
+        self.assumed_lane_width = sum(mode_bin_values) / len(mode_bin_values)
+
+    def edge_vectors_callback(self, message):
+        """
+        Receives lane boundary vectors and computes steering via a PID
+        controller (ported verbatim from your new edge_vectors_callback).
+        """
+        image_center_x = message.image_width / 2.0
+        target_center_x = image_center_x
+        if message.vector_count == 2:
+            center_left = (message.vector_1[0].x + message.vector_1[1].x) / 2.0
+            center_right = (message.vector_2[0].x + message.vector_2[1].x) / 2.0
+
+            target_center_x = (center_left + center_right) / 2.0
+
+            self._update_assumed_lane_width(abs(center_right - center_left))
+            self.no_vector_since = None  # lines visible again -- next loss gets a fresh advance phase
+
+        elif message.vector_count == 1:
+            # 1. Figure out which point is top and which is bottom
+            if message.vector_1[0].y > message.vector_1[1].y:
+                bottom_x = message.vector_1[0].x
+                top_x = message.vector_1[1].x
+            else:
+                bottom_x = message.vector_1[1].x
+                top_x = message.vector_1[0].x
+
+            # Use the middle of the line for "lookahead" centering
+            center_x = (bottom_x + top_x) / 2.0
+
+            self.get_logger().info(f"Current lane width: {self.assumed_lane_width}")
+
+            # 2. Check the lean of the line to perfectly identify it
+            if top_x > bottom_x:
+                # The line leans right, so it MUST be the LEFT boundary
+                target_center_x = center_x + (self.assumed_lane_width / 2.0)
+            else:
+                # The line leans left, so it MUST be the RIGHT boundary
+                target_center_x = center_x - (self.assumed_lane_width / 2.0)
+
+            self.no_vector_since = None  # at least one line visible -- not blind
+
+        else:
+            # ------------------ Sign-directed turn window ------------------
+            current_time = time.time()
+            if self.no_vector_since is None:
+                self.no_vector_since = current_time  # just went blind -- start the advance clock
+            time_blind = current_time - self.no_vector_since
+
+            target_letter = self._current_target_letter()
+            junction_direction = self.destination_directions.get(target_letter)
+
+            if junction_direction is not None and time_blind >= PRE_TURN_ADVANCE_SEC:
+                self.junction_direction = junction_direction
+                target_center_x = image_center_x - (junction_direction * TURN_NUDGE_PIXELS) # Yank the target point sideways in your prioritized turn direction to force a hard swing
+
+        error = image_center_x - target_center_x
+
+        # 2. Calculate Time Delta (dt)
+        current_time = self.get_clock().now()
+
+        # Prevent huge time delta on the very first frame
+        if self.last_time is None:
+            dt = 0.1  # Assume 0.1 seconds passed for the first frame
+        else:
+            dt_duration = current_time - self.last_time
+            dt = dt_duration.nanoseconds / 1e9  # Convert nanoseconds to seconds
+
+        if dt <= 0.0:
+            dt = 0.01  # Prevent division by zero on the very first frame
+
+        # 3. Proportional Term
+        p_term = self.Kp * error
+
+        # 4. Integral Term (with Anti-Windup)
+        self.integral_error += (error * dt)
+
+        # Limit the integral accumulator
+        max_integral = 5000.0
+        self.integral_error = max(min(self.integral_error, max_integral), -max_integral)
+
+        i_term = self.Ki * self.integral_error
+
+        # 5. Derivative Term
+        derivative = (error - self.prev_error) / dt
+        d_term = self.Kd * derivative
+
+        # 6. Compute Total Steering
+        raw_steering = p_term + i_term + d_term
+
+        # --- UPDATE STATES AND APPLY ---
+
+        # Save current state for the next frame
+        self.prev_error = error
+        self.last_time = current_time
+
+        # Apply limits bounds [-1.0, 1.0] and UPDATE THE VARIABLE!
+        self.target_turn = float(max(min(raw_steering, TURN_MAX), TURN_MIN))
+
+    def lidar_callback(self, message): # Callback for processing point cloud ranges
+        ranges = list(message.ranges) # Convert the LiDAR tuple to a list
+        num_readings = len(ranges) # Get total point count
+
+        front_left = ranges[0 : int(num_readings/4)] # Extract left-front sector
+        front_right = ranges[int(num_readings * 3/4) : num_readings] # Extract right-front sector
+        front_sector = front_right + front_left # Combine into forward sector
+        
+        max_range = 3.0 # Set max usable range
+        for i in range(len(front_sector)): # Loop through the forward points
+            if front_sector[i] > max_range or math.isinf(front_sector[i]): # Cap infinite or out-of-bound readings
+                front_sector[i] = max_range # Set to max range
+                
+        min_dist = min(front_sector) # Find distance to closest obstacle
+        min_index = front_sector.index(min_dist) # Find array index of closest obstacle
+        
+        bubble_radius = 20 # Define safety bubble size
+        start_index = max(0, min_index - bubble_radius) # Determine bubble start
+        end_index = min(len(front_sector), min_index + bubble_radius) # Determine bubble end
+        for i in range(start_index, end_index): # Loop through bubble region
+            front_sector[i] = 0.0 # Set reading to 0.0 (impassable)
+            
+        current_start = -1 # Track start of current gap
+        max_start = 0 # Track start of biggest gap
+        max_size = 0 # Track size of biggest gap
+        current_size = 0 # Track size of current gap
+        
+        for i in range(len(front_sector)): # Loop to find the widest clear gap
+            if front_sector[i] > 0.1: # If path is clear
+                if current_size == 0: # If this is a new gap
+                    current_start = i # Set start index
+                current_size += 1 # Increase size
+            else: # If path is blocked
+                if current_size > max_size: # If current gap is the largest
+                    max_size = current_size # Update max size
+                    max_start = current_start # Update max start index
+                current_size = 0 # Reset size for next gap
+                
+        # if min_dist < 1.0: # If obstacle is critically close
+        #     self.obstacle_detected = True # Flag obstacle presence
+        #     gap_center_index = max_start + (max_size // 2) # Find midpoint of largest gap
+        #     center_offset = gap_center_index - (len(front_sector) // 2) # Calculate index offset from vehicle center
+        #     self.avoidance_turn = float(center_offset * 0.01) # Convert offset to proportional steering command
+        # else: # If path is safe
+        #     self.obstacle_detected = False # Remove obstacle flag
+        #     self.avoidance_turn = 0.0 # Reset avoidance steering
+
+        # -------------------------- Parking Detection -------------------------
+        # Heuristic only: once all 3 patients are delivered, assume that pulling
+        # up close to something in front of us means we've entered the parking
+        # bay. This is a placeholder -- retune PARKING_STOP_DISTANCE (or replace
+        # this entirely with a better cue, e.g. a dedicated parking marker/QR)
+        # once you can see the real parking zone geometry.
+        if self.mission_state == 'MISSION_COMPLETE' and not self.parked_message_sent:
+            if min_dist < PARKING_STOP_DISTANCE:
+                self.rover_move_manual_mode(0.0, 0.0)
+                self.send_server_message("PARKED")
+                self.parked_message_sent = True
+                self.get_logger().info("Reached parking distance threshold -> sent PARKED to server.")
+
+    # ------------------ Server Communication Helpers ------------------
+
+    def _next_uid(self):
+        """Advances our own rolling message-ID counter (wraps at 256, matching uint8)."""
+        uid = self.own_uid_counter
+        self.own_uid_counter = (self.own_uid_counter + 1) % 256
+        return uid
+
+    def extract_building_id(self, raw_text):
+        """
+        Pulls a known building ID (PATIENT_n / HOSPITAL_n / FAKE_HOSPITAL_n) out of
+        a raw string. Handles both a bare "PATIENT_1" and a wrapped
+        "{LOC: PATIENT_1}" style payload, since the README shows both forms.
+        Returns None if nothing recognizable is found.
+        """
+        if not raw_text:
+            return None
+        match = BUILDING_ID_PATTERN.search(raw_text)
+        return match.group(1) if match else None
+
+    def send_server_message(self, text_msg, ack=0, uid=None):
+        """
+        Sends a message to the Server.
+        - For NEW outgoing data (QR results, PARKED, etc.), leave uid=None: we'll
+          stamp it with our own rolling counter and ack=0.
+        - For an ACK reply to something the server just sent us, pass ack=1 and
+          uid=<the uid we received>, so the server can match it to the right packet.
+        """
+        server_msg = ServerCommunication()
+        server_msg.src = 1                                  # Buggy
+        server_msg.dest = 2                                 # Server
+        server_msg.uid = uid if uid is not None else self._next_uid()
+        server_msg.ack = ack
+        server_msg.msg = text_msg
+        self.publisher_server.publish(server_msg)
+        self.get_logger().info(
+            f"Sent to Server: uid={server_msg.uid} ack={server_msg.ack} msg='{text_msg}'")
+
+    def _select_next_patient(self):
+        """Advances current_patient_letter to the next not-yet-delivered patient."""
+        for letter in self.patient_search_order:
+            if LETTER_TO_BUILDING[letter] not in self.delivered_patients:
+                self.current_patient_letter = letter
+                return
+        self.current_patient_letter = None  # all delivered
+
+    # ------------------ Callback Implementations ------------------
+
+    def server_communication_callback(self, message):
+        """
+        Receives coordination commands from the server.
+
+        Per ServerCommunicationGuide.md, every packet is either:
+        - an ACK from the server (message.ack == 1) confirming something WE sent
+          earlier -- no reply needed, just note it.
+        - a fresh data packet from the server (message.ack == 0) -- we MUST send
+          back an ack=1 packet with the SAME uid immediately, or after 5 retries
+          the server gives up and ends the run as "Connection Lost".
+        """
+        if message.dest != 1:
+            return  # If not addressed to the Buggy, then just ignore
+
+        if message.ack == 1:
+            # This just confirms the server received something we sent
+            self.get_logger().info(f"Server ACKed our uid={message.uid}")
+            return
+
+        # Fresh data from the server: ack it right away, then act on the payload.
+        self.send_server_message("", ack=1, uid=message.uid)
+        self.get_logger().info(f"Received Server Message: '{message.msg}'")
+
+        if self.mission_state == 'AWAIT_HOSPITAL_ASSIGNMENT':
+            hospital_id = self.extract_building_id(message.msg)
+            if hospital_id and hospital_id.startswith('HOSPITAL_'):
+                self.assigned_hospital_id = hospital_id
+                self.current_hospital_letter = BUILDING_TO_LETTER.get(hospital_id)
+                self.mission_state = 'SEARCH_HOSPITAL'
+                self.get_logger().info(
+                    f"Assigned hospital: {hospital_id} (follow sign '{self.current_hospital_letter}')")
+
+        elif self.mission_state == 'MISSION_COMPLETE':
+            # Server's reply to our "PARKED" message is either "OK" or "INVALID"
+            if message.msg == "OK":
+                self.mission_state = 'PARKED'
+                self.get_logger().info("Server confirmed parking. Mission fully complete!")
+            elif message.msg == "INVALID":
+                self.parked_message_sent = False  # allow another PARKED attempt
+                self.get_logger().warn("Server rejected parking position -- retrying.")
+
+    def _current_target_letter(self):
+        """Which lettered sign (A/B/C or X/Y/Z) we care about right now, or None."""
+        if self.mission_state == 'SEARCH_PATIENT':
+            return self.current_patient_letter
+        elif self.mission_state == 'SEARCH_HOSPITAL':
+            return self.current_hospital_letter
+        return None
+
+    def _handle_building_detection(self, building_id):
+        """
+        Behavior depends on mission_state:
+        - SEARCH_PATIENT: if this is a not-yet-delivered patient, report it to
+          the server and wait for a hospital assignment.
+        - SEARCH_HOSPITAL: if it matches our assigned hospital, confirm
+          delivery. If it's a fake hospital or the wrong real hospital, do
+          nothing (reporting there is a scoring penalty) -- just keep driving.
+        """
+        if self.mission_state == 'SEARCH_PATIENT':
+            if building_id.startswith('PATIENT_') and building_id not in self.delivered_patients:
+                self.current_patient_id = building_id
+                self.get_logger().info(f"Reporting patient {building_id} to server.")
+                self.send_server_message(building_id)
+                self.mission_state = 'AWAIT_HOSPITAL_ASSIGNMENT'
+                self.qr_scan_pause_ticks = QR_SCAN_PAUSE_TICKS
+
+        elif self.mission_state == 'SEARCH_HOSPITAL':
+            if building_id == self.assigned_hospital_id:
+                self.get_logger().info(f"Confirmed correct hospital: {building_id}")
+                self.send_server_message(building_id)
+                self.qr_scan_pause_ticks = QR_SCAN_PAUSE_TICKS
+                self.delivered_patients.add(self.current_patient_id)
+                self.current_patient_id = None
+                self.assigned_hospital_id = None
+                self.current_hospital_letter = None
+
+                if len(self.delivered_patients) >= 3:
+                    self.mission_state = 'MISSION_COMPLETE'
+                    self.get_logger().info("All 3 patients delivered! Heading for bonus parking.")
+                else:
+                    self.mission_state = 'SEARCH_PATIENT'
+                    self._select_next_patient()
+            elif building_id.startswith('FAKE_HOSPITAL'):
+                self.get_logger().warn(f"Ignoring fake hospital {building_id} -- not reporting it.")
+            else:
+                self.get_logger().warn(
+                    f"Saw {building_id}, but target is {self.assigned_hospital_id} -- continuing.")
+
+    def qr_detection_callback(self, message):
+        """
+        Parses the raw QR string and hands it to the shared handler above.
+        """
+        raw = message.data
+        self.get_logger().info(f"Heard QR code: {raw}")
+        building_id = self.extract_building_id(raw)
+        if building_id is None:
+            return
+        self._handle_building_detection(building_id)
+
+    def sign_board_callback(self, message):
+        """
+        We cache the raw frame regardless, then immediately check whether it contains our
+        current target letter -- if so, open the turn window right away via
+        _open_turn_window().
+        """
+
+        target_letter = self._current_target_letter()
+        if target_letter is None:
+            return  # not currently navigating toward any specific building
+
+        direction = self._direction_for_letter(message.data, target_letter)
+        if direction is None:
+            return  # this frame didn't include a panel for our target letter
+
+        self._open_turn_window(direction, target_letter)
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = LineFollower()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()
