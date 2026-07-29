@@ -36,7 +36,7 @@ except ImportError:
     pyzbar = None
 
 # Minimum QR bounding-box side length (in pixels) to trust a detection.
-MIN_QR_SIDE_PX = 40
+MIN_QR_SIDE_PX = 30
 
 
 class QRDetector(Node):

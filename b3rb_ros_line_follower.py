@@ -15,6 +15,7 @@
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 import time
 import re
 import math
@@ -44,12 +45,12 @@ BUILDING_TO_LETTER = {v: k for k, v in LETTER_TO_BUILDING.items()}
 # arrives wrapped like "{LOC: PATIENT_1}" instead of a bare "PATIENT_1".
 BUILDING_ID_PATTERN = re.compile(r'(FAKE_HOSPITAL_\d|HOSPITAL_\d|PATIENT_\d)')
 
-# Heuristic distance (m) for Bonus Task
+# Heuristic distance (m) for the Bonus Task
 PARKING_STOP_DISTANCE = 0.5
 
 # How many pixels to offset target_center_x by, in edge_vectors_callback,
 # while a sign-directed turn window is open.
-TURN_NUDGE_PIXELS = 150.0
+TURN_NUDGE_PIXELS = 130.0
 
 # Once vectors are lost (vector_count == 0) and we know which way to turn,
 # keep driving straight for this many seconds BEFORE starting the sign-
@@ -71,6 +72,24 @@ LANE_WIDTH_BIN_PX = 8.0
 # Hard cap on stored samples regardless of time, just so a runaway frame
 # rate can't grow this unbounded.
 LANE_WIDTH_HISTORY_MAXLEN = 300
+
+
+FRONT_HALF_ANGLE = math.radians(20)
+SIDE_HALF_ANGLE = math.radians(70)
+OBSTACLE_TRIGGER_DIST = 0.8
+CLEAR_DIST = 1.0
+DESIRED_WALL_DIST = 0.5
+KP_WALL = 1.0
+MAX_CORRECTION = 0.6
+
+AVOIDANCE_ANGULAR_SPEED_MAX = 0.9
+AVOIDANCE_ANGULAR_SPEED_MIN = 0.35
+
+AVOIDANCE_MAX_DURATION_SEC = 1.5
+AVOIDANCE_OVERTIME_ANGULAR_SPEED = 0.2
+
+RECOVERY_RAMP_TICKS = 5
+
 
 # ------------------ Protocol-Driven Stopping ------------------
 # Mission states where the buggy sits completely still because it's waiting
@@ -113,7 +132,7 @@ class LineFollower(Node):
             LaserScan,
             '/scan',
             self.lidar_callback,
-            QOS_PROFILE_DEFAULT)
+            qos_profile_sensor_data)
 
         # 3. Server Communication Feedback Loop
         self.subscription_server = self.create_subscription(
@@ -151,15 +170,27 @@ class LineFollower(Node):
             QOS_PROFILE_DEFAULT)
 
         # ------------------ State Variables & Timer ------------------
+        
         # Default controls: drive straight slowly
         self.target_speed = 1.0
         self.target_turn = 0.0
         self.destination_directions={}
         self.junction_direction=0.0
+        self.avoidance_started_at = 0.0     # NEW: for the duration cap
+        self.recovery_ticks_left = 0        # NEW: for the ramp-down
+        self.recovery_start_turn = 0.0 
+
 
         # State variables
         self.obstacle_detected = False
         self.avoidance_turn = 0.0
+
+        # Lidar avoidance state machine: FORWARD (camera owns steering) ->
+        # AVOIDING (turning away from a newly-seen obstacle) -> FOLLOWING
+        # (hugging its side until it's fully passed) -> back to FORWARD.
+        self.lidar_state = 'FORWARD'
+        self.turn_direction = 1     # +1 = steer left, -1 = steer right
+        self.follow_side = -1       # which side (+1 left / -1 right) to wall-follow
 
         # ------------------ PID Lane-Centering State ------------------
         self.last_time = None       # WAIT to start the clock until the first vector message arrives
@@ -179,8 +210,8 @@ class LineFollower(Node):
 
         self.delivered_patients = set()      # e.g. {'PATIENT_1', 'PATIENT_2'}
         
-        self.current_patient_letter = 'C'
-        self.current_patient_id = 'PATIENT_3'
+        self.current_patient_letter = 'A'
+        self.current_patient_id = 'PATIENT_1'       # set once we actually scan its QR
 
         self.current_hospital_letter = None  # sign letter (X/Y/Z) for the assigned hospital
         self.assigned_hospital_id = None      # e.g. 'HOSPITAL_2', filled in by the server
@@ -210,13 +241,8 @@ class LineFollower(Node):
             self.publisher_joy.publish(msg)
             return
 
-        if self.obstacle_detected:
-            final_turn = self.avoidance_turn + self.target_turn
-            clamped_turn = max(min(final_turn, TURN_MAX), TURN_MIN)
-            msg.axes = [0.0, 0.2, 0.0, clamped_turn]
-        else: # If cruising normally
-            clamped_turn = max(min(self.target_turn, TURN_MAX), TURN_MIN)
-            msg.axes = [0.0, self.target_speed, 0.0, clamped_turn]
+        clamped_turn = max(min(self.target_turn, TURN_MAX), TURN_MIN)
+        msg.axes = [0.0, self.target_speed, 0.0, clamped_turn]
 
         self.publisher_joy.publish(msg) # Publish to Cerebri
 
@@ -309,6 +335,9 @@ class LineFollower(Node):
         Receives lane boundary vectors and computes steering via a PID
         controller (ported verbatim from your new edge_vectors_callback).
         """
+        if self.lidar_state != 'FORWARD':
+            return
+
         image_center_x = message.image_width / 2.0
         target_center_x = image_center_x
         if message.vector_count == 2:
@@ -393,62 +422,98 @@ class LineFollower(Node):
         # Apply limits bounds [-1.0, 1.0] and UPDATE THE VARIABLE
         self.target_turn = float(max(min(raw_steering, TURN_MAX), TURN_MIN))
 
-    def lidar_callback(self, message): # Callback for processing point cloud ranges
-        ranges = list(message.ranges) # Convert the LiDAR tuple to a list
-        num_readings = len(ranges) # Get total point count
 
-        front_left = ranges[0 : int(num_readings/4)] # Extract left-front sector
-        front_right = ranges[int(num_readings * 3/4) : num_readings] # Extract right-front sector
-        front_sector = front_right + front_left # Combine into forward sector
-        
-        max_range = 3.0 # Set max usable range
-        for i in range(len(front_sector)): # Loop through the forward points
-            if front_sector[i] > max_range or math.isinf(front_sector[i]): # Cap infinite or out-of-bound readings
-                front_sector[i] = max_range # Set to max range
-                
-        min_dist = min(front_sector) # Find distance to closest obstacle
-        min_index = front_sector.index(min_dist) # Find array index of closest obstacle
-        
-        bubble_radius = 20 # Define safety bubble size
-        start_index = max(0, min_index - bubble_radius) # Determine bubble start
-        end_index = min(len(front_sector), min_index + bubble_radius) # Determine bubble end
-        for i in range(start_index, end_index): # Loop through bubble region
-            front_sector[i] = 0.0 # Set reading to 0.0 (impassable)
-            
-        current_start = -1 # Track start of current gap
-        max_start = 0 # Track start of biggest gap
-        max_size = 0 # Track size of biggest gap
-        current_size = 0 # Track size of current gap
-        
-        for i in range(len(front_sector)): # Loop to find the widest clear gap
-            if front_sector[i] > 0.1: # If path is clear
-                if current_size == 0: # If this is a new gap
-                    current_start = i # Set start index
-                current_size += 1 # Increase size
-            else: # If path is blocked
-                if current_size > max_size: # If current gap is the largest
-                    max_size = current_size # Update max size
-                    max_start = current_start # Update max start index
-                current_size = 0 # Reset size for next gap
-                
-        # if min_dist < 1.0: # If obstacle is critically close
-        #     self.get_logger().warn("OBSTACLE DETECTED!")
-        #     self.obstacle_detected = True # Flag obstacle presence
-        #     gap_center_index = max_start + (max_size // 2) # Find midpoint of largest gap
-        #     center_offset = gap_center_index - (len(front_sector) // 2) # Calculate index offset from vehicle center
-        #     self.avoidance_turn = float(center_offset * 0.01) # Convert offset to proportional steering command
-        # else: # If path is safe
-        #     self.obstacle_detected = False # Remove obstacle flag
-        #     self.avoidance_turn = 0.0 # Reset avoidance steering
+    def lidar_callback(self, message):
+        min_front = float('inf')
+        min_left = float('inf')
+        min_right = float('inf')
+        angle = message.angle_min
+
+        for r in message.ranges:
+            if message.range_min < r < message.range_max:
+                if -FRONT_HALF_ANGLE <= angle <= FRONT_HALF_ANGLE:
+                    min_front = min(min_front, r)
+                elif FRONT_HALF_ANGLE < angle <= SIDE_HALF_ANGLE:
+                    min_left = min(min_left, r)
+                elif -SIDE_HALF_ANGLE <= angle < -FRONT_HALF_ANGLE:
+                    min_right = min(min_right, r)
+            angle += message.angle_increment
+
+        if min_front < OBSTACLE_TRIGGER_DIST:
+            if self.lidar_state != 'AVOIDING':
+                self.turn_direction = 1 if min_left > min_right else -1
+                self.follow_side = -self.turn_direction
+                self.avoidance_started_at = time.time()
+                self.get_logger().info(
+                    f"Obstacle at {min_front:.2f}m, steering "
+                    f"{'left' if self.turn_direction > 0 else 'right'}")
+
+            self.lidar_state = 'AVOIDING'
+            self.obstacle_detected = True
+
+            elapsed = time.time() - self.avoidance_started_at
+            if elapsed > AVOIDANCE_MAX_DURATION_SEC:
+    
+                turn_mag = AVOIDANCE_OVERTIME_ANGULAR_SPEED
+            else:
+                turn_mag = self._avoidance_turn_magnitude(min_front)
+
+            self.target_turn = self.turn_direction * turn_mag
+            self.target_speed = SPEED_MAX * 1.0
+            return
+
+
+        if self.lidar_state == 'AVOIDING':
+            if min_front > CLEAR_DIST:
+                self.lidar_state = 'RECOVERING'
+                self.recovery_ticks_left = RECOVERY_RAMP_TICKS
+                self.recovery_start_turn = self.turn_direction * self._avoidance_turn_magnitude(min_front)
+                self.get_logger().info("Front clear -- ramping turn back to camera control.")
+            else:
+                elapsed = time.time() - self.avoidance_started_at
+                turn_mag = (AVOIDANCE_OVERTIME_ANGULAR_SPEED
+                            if elapsed > AVOIDANCE_MAX_DURATION_SEC
+                            else self._avoidance_turn_magnitude(min_front))
+                self.target_turn = self.turn_direction * turn_mag
+                self.target_speed = SPEED_MAX * 1.0
+
+
+        elif self.lidar_state == 'RECOVERING':
+            frac = self.recovery_ticks_left / RECOVERY_RAMP_TICKS
+            self.target_turn = self.recovery_start_turn * frac
+            self.target_speed = SPEED_MAX * 1.0
+            self.recovery_ticks_left -= 1
+
+            if self.recovery_ticks_left <= 0:
+                self.lidar_state = 'FORWARD'
+                self.obstacle_detected = False
+                self.avoidance_turn = 0.0
+                self.get_logger().info("Recovery ramp complete -- handing control back to camera (FORWARD).")
 
         # -------------------------- Parking Detection -------------------------
         if self.mission_state == 'MISSION_COMPLETE' and not self.parked_message_sent:
-            if min_dist < PARKING_STOP_DISTANCE:
+            if min_front < PARKING_STOP_DISTANCE:
                 self.rover_move_manual_mode(0.0, 0.0)
                 self.send_server_message("PARKED")
                 self.parked_message_sent = True
                 self.get_logger().info("Reached parking distance threshold -> sent PARKED to server.")
 
+    def _avoidance_turn_magnitude(self, min_front):
+        """
+        Scales the avoidance turn between AVOIDANCE_ANGULAR_SPEED_MIN and
+        AVOIDANCE_ANGULAR_SPEED_MAX based on how close the obstacle still is.
+        min_front near OBSTACLE_TRIGGER_DIST (just triggered, most urgent) ->
+        near MAX. min_front near CLEAR_DIST (about to exit) -> near MIN.
+        This is what stops the buggy from holding a near-max turn for the
+        entire time it's skirting a wide obstacle.
+        """
+        span = CLEAR_DIST - OBSTACLE_TRIGGER_DIST
+        if span <= 0:
+            return AVOIDANCE_ANGULAR_SPEED_MAX
+        frac = (CLEAR_DIST - min_front) / span
+        frac = max(0.0, min(1.0, frac))
+        return AVOIDANCE_ANGULAR_SPEED_MIN + frac * (AVOIDANCE_ANGULAR_SPEED_MAX - AVOIDANCE_ANGULAR_SPEED_MIN)
+    
     # ------------------ Server Communication Helpers ------------------
 
     def _next_uid(self):
@@ -534,7 +599,7 @@ class LineFollower(Node):
             patient_id = self.extract_building_id(message.msg)
             if patient_id and patient_id.startswith('PATIENT_'):
                 self.current_patient_letter = BUILDING_TO_LETTER.get(patient_id)
-                self.current_patient_id = patient_id  # fresh target -- haven't found its QR yet
+                self.current_patient_id = patient_id
                 self.mission_state = 'SEARCH_PATIENT'
                 self.get_logger().info(
                     f"Assigned next patient: {patient_id} -- resuming, following sign '{self.current_patient_letter}'")
@@ -570,10 +635,10 @@ class LineFollower(Node):
           keep driving.
         """
         if self.mission_state == 'SEARCH_PATIENT':
-            if building_id == self.current_patient_id and building_id not in self.delivered_patients :
+            if building_id == self.current_patient_id and building_id not in self.delivered_patients:
                 self.get_logger().info(f"Reporting patient {building_id} to server.")
                 self.send_server_message(building_id)
-                self.mission_state = 'AWAIT_HOSPITAL_ASSIGNMENT'  # stop and wait -- see STOPPED_MISSION_STATES
+                self.mission_state = 'AWAIT_HOSPITAL_ASSIGNMENT'
 
         elif self.mission_state == 'SEARCH_HOSPITAL':
             if building_id == self.assigned_hospital_id:
@@ -585,10 +650,10 @@ class LineFollower(Node):
                 self.current_hospital_letter = None
 
                 if len(self.delivered_patients) >= 3:
-                    self.mission_state = 'AWAIT_PARKING_GO'  # stop -- wait for this message's ack, then park
+                    self.mission_state = 'AWAIT_PARKING_GO'
                     self.get_logger().info("All 3 patients delivered! Waiting for final acknowledgement before parking.")
                 else:
-                    self.mission_state = 'AWAIT_NEXT_PATIENT'  # stop and wait -- see STOPPED_MISSION_STATES
+                    self.mission_state = 'AWAIT_NEXT_PATIENT'
             elif building_id.startswith('FAKE_HOSPITAL'):
                 self.get_logger().warn(f"Ignoring fake hospital {building_id} -- not reporting it.")
             else:
