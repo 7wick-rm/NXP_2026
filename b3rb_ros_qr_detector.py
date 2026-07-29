@@ -13,11 +13,14 @@
 # limitations under the License.
 
 """
-b3rb_ros_qr_detection
+b3rb_ros_qr_detection V2
+=============================================================================
 - Grayscale + histogram equalization preprocessing
-- Minimum QR pixel-size gate (avoids publishing far-away, unreliable reads)
+- pyzbar (ZBar) detection -- more robust than OpenCV's QRCodeDetector against
+  motion blur, off-angle signs, and marginal image quality
+- Minimum QR pixel-size gate, computed from pyzbar's own polygon corners
+  (avoids publishing far-away, unreliable reads)
 - Debounce (only publishes when the decoded payload changes)
-- OpenCV primary detector, pyzbar fallback
 """
 
 import rclpy
@@ -62,7 +65,12 @@ class QRDetector(Node):
             '/qr_detection',
             10)
 
-        self.get_logger().info("QR Detector Node V2 started. Waiting for images...")
+        if pyzbar is None:
+            self.get_logger().error(
+                "pyzbar is not installed -- QR detection will not work. "
+                "Run: pip install pyzbar")
+
+        self.get_logger().info("QR Detector Node started. Waiting for images...")
 
     def camera_image_callback(self, message):
         """Processes incoming camera frames to detect QR codes."""
@@ -86,32 +94,34 @@ class QRDetector(Node):
 
     def detect_qr_code(self, image):
         """
-        Detect and decode QR code in the image.
-
-        Pipeline: grayscale + equalize -> OpenCV detector (size-gated) -> pyzbar fallback.
+        Detect and decode QR code in the image using pyzbar exclusively.
         """
+        if pyzbar is None:
+            return None  # already warned once at startup
+
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         gray = cv2.equalizeHist(gray)
 
-        # --- Method 1: OpenCV Built-in QR Detector ---
-        try:
-            detector = cv2.QRCodeDetector()
-            data, bbox, _ = detector.detectAndDecode(gray)
-            if bbox is not None and data != "":
-                side = cv2.norm(bbox[0][0] - bbox[0][1])
-                if side >= MIN_QR_SIDE_PX:
-                    return data
-                else:
-                    self.get_logger().info(
-                        f"QR too small ({side:.0f}px < {MIN_QR_SIDE_PX}px), ignoring")
-        except Exception as e:
-            self.get_logger().info(f"OpenCV QR Detection failed: {e}")
+        decoded_objects = pyzbar.decode(gray)
+        for obj in decoded_objects:
+            if obj.type != 'QRCODE':
+                continue  # ignore other barcode types pyzbar can also read
 
-        # --- Method 2: Pyzbar fallback ---
-        if pyzbar is not None:
-            decoded_objects = pyzbar.decode(gray)
-            for obj in decoded_objects:
+            polygon = obj.polygon
+            if len(polygon) >= 2:
+                p0 = np.array([polygon[0].x, polygon[0].y])
+                p1 = np.array([polygon[1].x, polygon[1].y])
+                side = np.linalg.norm(p0 - p1)
+            else:
+                # Fallback if pyzbar didn't give us a polygon for some reason:
+                # axis-aligned bounding box width as an approximate side length.
+                side = obj.rect.width
+
+            if side >= MIN_QR_SIDE_PX:
                 return obj.data.decode('utf-8')
+            else:
+                self.get_logger().info(
+                    f"QR too small ({side:.0f}px < {MIN_QR_SIDE_PX}px), ignoring")
 
         return None
 

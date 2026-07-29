@@ -44,6 +44,9 @@ BUILDING_TO_LETTER = {v: k for k, v in LETTER_TO_BUILDING.items()}
 # arrives wrapped like "{LOC: PATIENT_1}" instead of a bare "PATIENT_1".
 BUILDING_ID_PATTERN = re.compile(r'(FAKE_HOSPITAL_\d|HOSPITAL_\d|PATIENT_\d)')
 
+# Heuristic distance (m) used to guess "we've pulled into the parking bay /
+# hit the far wall" for the bonus task. This is track-geometry dependent —
+# retune once you can see the real parking zone in the Regional Finale world.
 PARKING_STOP_DISTANCE = 0.5
 
 # After a sign matching our target is seen, keep the virtual-center turn nudge
@@ -156,7 +159,7 @@ class LineFollower(Node):
         # ------------------ State Variables & Timer ------------------
         
         # Default controls: drive straight slowly
-        self.target_speed = 0.5
+        self.target_speed = 1.0
         self.target_turn = 0.0
         self.destination_directions={}
         self.junction_direction=0.0
@@ -397,45 +400,46 @@ class LineFollower(Node):
         # Apply limits bounds [-1.0, 1.0] and UPDATE THE VARIABLE
         self.target_turn = float(max(min(raw_steering, TURN_MAX), TURN_MIN))
 
-    def lidar_callback(self, message):
-        ranges = list(message.ranges)
-        num_readings = len(ranges)
+    def lidar_callback(self, message): # Callback for processing point cloud ranges
+        ranges = list(message.ranges) # Convert the LiDAR tuple to a list
+        num_readings = len(ranges) # Get total point count
 
-        front_left = ranges[0 : int(num_readings/4)]
-        front_right = ranges[int(num_readings * 3/4) : num_readings]
-        front_sector = front_right + front_left
+        front_left = ranges[0 : int(num_readings/4)] # Extract left-front sector
+        front_right = ranges[int(num_readings * 3/4) : num_readings] # Extract right-front sector
+        front_sector = front_right + front_left # Combine into forward sector
         
-        max_range = 3.0 
-        for i in range(len(front_sector)):
-            if front_sector[i] > max_range or math.isinf(front_sector[i]):
-                front_sector[i] = max_range
+        max_range = 3.0 # Set max usable range
+        for i in range(len(front_sector)): # Loop through the forward points
+            if front_sector[i] > max_range or math.isinf(front_sector[i]): # Cap infinite or out-of-bound readings
+                front_sector[i] = max_range # Set to max range
                 
-        min_dist = min(front_sector)
-        min_index = front_sector.index(min_dist)
+        min_dist = min(front_sector) # Find distance to closest obstacle
+        min_index = front_sector.index(min_dist) # Find array index of closest obstacle
         
-        bubble_radius = 20
-        start_index = max(0, min_index - bubble_radius)
-        end_index = min(len(front_sector), min_index + bubble_radius)
-        for i in range(start_index, end_index):
-            front_sector[i] = 0.0
+        bubble_radius = 20 # Define safety bubble size
+        start_index = max(0, min_index - bubble_radius) # Determine bubble start
+        end_index = min(len(front_sector), min_index + bubble_radius) # Determine bubble end
+        for i in range(start_index, end_index): # Loop through bubble region
+            front_sector[i] = 0.0 # Set reading to 0.0 (impassable)
             
-        current_start = -1
-        max_start = 0
-        max_size = 0 
-        current_size = 0
+        current_start = -1 # Track start of current gap
+        max_start = 0 # Track start of biggest gap
+        max_size = 0 # Track size of biggest gap
+        current_size = 0 # Track size of current gap
         
-        for i in range(len(front_sector)):
-            if front_sector[i] > 0.1:
-                if current_size == 0: 
-                    current_start = i 
-                current_size += 1 
-            else: 
-                if current_size > max_size: 
-                    max_size = current_size 
-                    max_start = current_start 
-                current_size = 0
+        for i in range(len(front_sector)): # Loop to find the widest clear gap
+            if front_sector[i] > 0.1: # If path is clear
+                if current_size == 0: # If this is a new gap
+                    current_start = i # Set start index
+                current_size += 1 # Increase size
+            else: # If path is blocked
+                if current_size > max_size: # If current gap is the largest
+                    max_size = current_size # Update max size
+                    max_start = current_start # Update max start index
+                current_size = 0 # Reset size for next gap
                 
         # if min_dist < 1.0: # If obstacle is critically close
+        #     self.get_logger().warn("OBSTACLE DETECTED!")
         #     self.obstacle_detected = True # Flag obstacle presence
         #     gap_center_index = max_start + (max_size // 2) # Find midpoint of largest gap
         #     center_offset = gap_center_index - (len(front_sector) // 2) # Calculate index offset from vehicle center
