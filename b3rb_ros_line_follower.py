@@ -44,23 +44,17 @@ BUILDING_TO_LETTER = {v: k for k, v in LETTER_TO_BUILDING.items()}
 # arrives wrapped like "{LOC: PATIENT_1}" instead of a bare "PATIENT_1".
 BUILDING_ID_PATTERN = re.compile(r'(FAKE_HOSPITAL_\d|HOSPITAL_\d|PATIENT_\d)')
 
-# Heuristic distance (m) used to guess "we've pulled into the parking bay /
-# hit the far wall" for the bonus task. This is track-geometry dependent —
-# retune once you can see the real parking zone in the Regional Finale world.
+# Heuristic distance (m) for Bonus Task
 PARKING_STOP_DISTANCE = 0.5
-
-# After a sign matching our target is seen, keep the virtual-center turn nudge
-# (in edge_vectors_callback) active for this many seconds before auto-closing.
-TURN_WINDOW_DURATION_SEC = 10.0
 
 # How many pixels to offset target_center_x by, in edge_vectors_callback,
 # while a sign-directed turn window is open.
-TURN_NUDGE_PIXELS = 200.0
+TURN_NUDGE_PIXELS = 150.0
 
 # Once vectors are lost (vector_count == 0) and we know which way to turn,
 # keep driving straight for this many seconds BEFORE starting the sign-
 # directed swing.
-PRE_TURN_ADVANCE_SEC = 1
+PRE_TURN_ADVANCE_SEC = 0.5
 
 # ------------------ Lane-Width Estimation ------------------
 # We keep a short rolling history of measurements and
@@ -76,7 +70,7 @@ LANE_WIDTH_HISTORY_WINDOW_SEC = 4.0
 LANE_WIDTH_BIN_PX = 8.0
 # Hard cap on stored samples regardless of time, just so a runaway frame
 # rate can't grow this unbounded.
-LANE_WIDTH_HISTORY_MAXLEN = 200
+LANE_WIDTH_HISTORY_MAXLEN = 300
 
 # ------------------ Protocol-Driven Stopping ------------------
 # Mission states where the buggy sits completely still because it's waiting
@@ -157,7 +151,6 @@ class LineFollower(Node):
             QOS_PROFILE_DEFAULT)
 
         # ------------------ State Variables & Timer ------------------
-        
         # Default controls: drive straight slowly
         self.target_speed = 1.0
         self.target_turn = 0.0
@@ -177,7 +170,7 @@ class LineFollower(Node):
         self.no_vector_since = None  # timestamp of when vector_count last dropped to 0
 
         # PID constants
-        self.Kp = 0.004
+        self.Kp = 0.005
         self.Ki = 0.0
         self.Kd = 0.001
 
@@ -187,7 +180,7 @@ class LineFollower(Node):
         self.delivered_patients = set()      # e.g. {'PATIENT_1', 'PATIENT_2'}
         
         self.current_patient_letter = 'A'
-        self.current_patient_id = None       # set once we actually scan its QR
+        self.current_patient_id = 'PATIENT_1'       # set once we actually scan its QR
 
         self.current_hospital_letter = None  # sign letter (X/Y/Z) for the assigned hospital
         self.assigned_hospital_id = None      # e.g. 'HOSPITAL_2', filled in by the server
@@ -541,7 +534,7 @@ class LineFollower(Node):
             patient_id = self.extract_building_id(message.msg)
             if patient_id and patient_id.startswith('PATIENT_'):
                 self.current_patient_letter = BUILDING_TO_LETTER.get(patient_id)
-                self.current_patient_id = None  # fresh target -- haven't found its QR yet
+                self.current_patient_id = patient_id  # fresh target -- haven't found its QR yet
                 self.mission_state = 'SEARCH_PATIENT'
                 self.get_logger().info(
                     f"Assigned next patient: {patient_id} -- resuming, following sign '{self.current_patient_letter}'")
@@ -577,8 +570,7 @@ class LineFollower(Node):
           keep driving.
         """
         if self.mission_state == 'SEARCH_PATIENT':
-            if building_id.startswith('PATIENT_') and building_id not in self.delivered_patients:
-                self.current_patient_id = building_id
+            if building_id == self.current_patient_id and building_id not in self.delivered_patients :
                 self.get_logger().info(f"Reporting patient {building_id} to server.")
                 self.send_server_message(building_id)
                 self.mission_state = 'AWAIT_HOSPITAL_ASSIGNMENT'  # stop and wait -- see STOPPED_MISSION_STATES
