@@ -179,8 +179,8 @@ class LineFollower(Node):
 
         self.delivered_patients = set()      # e.g. {'PATIENT_1', 'PATIENT_2'}
         
-        self.current_patient_letter = 'A'
-        self.current_patient_id = 'PATIENT_1'       # set once we actually scan its QR
+        self.current_patient_letter = 'C'
+        self.current_patient_id = 'PATIENT_3'
 
         self.current_hospital_letter = None  # sign letter (X/Y/Z) for the assigned hospital
         self.assigned_hospital_id = None      # e.g. 'HOSPITAL_2', filled in by the server
