@@ -33,13 +33,13 @@ lower_bound = np.array([0, 0, 0])
 
 # Lower it further if shadow patches still show up as white blobs; 
 # raise it if the real line starts developing holes when it passes through a shaded area.
-BLACK_V_MAX = 50
+BLACK_V_MAX = 10
 upper_bound = np.array([179, 255, BLACK_V_MAX])
 
 # HINT: You can adjust what percentage of the image from the bottom is analyzed.
 # Lower portions are closer to the buggy, while upper portions see further ahead.
 VECTOR_IMAGE_HEIGHT_PERCENTAGE = 0.33
-VECTOR_MAGNITUDE_MINIMUM = 2.25
+VECTOR_MAGNITUDE_MINIMUM = 2.0
 
 # Raise it if real (slightly thicker, close-up) line segments
 # are getting rejected; lower it if wide shadow patches still leak through.
