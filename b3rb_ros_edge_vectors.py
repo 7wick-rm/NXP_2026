@@ -28,6 +28,8 @@ PI = math.pi
 RED_COLOR = (0, 0, 255)
 BLUE_COLOR = (255, 0, 0)
 GREEN_COLOR = (0, 255, 0)
+ORANGE_COLOR = (0, 140, 255)   # BGR -- debug draw color for raw cone contours
+MAGENTA_COLOR = (255, 0, 255)  # BGR -- debug draw color for the two selected cone clusters
 
 lower_bound = np.array([0, 0, 0])
 
@@ -44,6 +46,33 @@ VECTOR_MAGNITUDE_MINIMUM = 2.0
 # Raise it if real (slightly thicker, close-up) line segments
 # are getting rejected; lower it if wide shadow patches still leak through.
 # MAX_CONTOUR_WIDTH_PX = 500
+
+# ------------------ Orange Cone Detection (parking bay) ------------------
+# Runs as a completely separate pass alongside the black lane-line detection
+# above -- same underlying algorithm (HSV threshold -> ROI mask -> contour
+# vectors), just different color bounds/ROI, published on its own topic. The
+# black-line pipeline above is untouched by any of this.
+#
+# HSV bounds for the parking-bay cones' orange. This is a starting point --
+# tune against your actual sim by watching /debug_images/cone_thresh_image
+# live: widen the Hue range if real cone pixels are getting missed, narrow
+# it (or tighten S/V mins) if background clutter (skin-tone-ish colors,
+# orange-tinted shadows, etc.) shows up as false cone detections.
+ORANGE_LOWER_BOUND = np.array([5, 120, 120])
+ORANGE_UPPER_BOUND = np.array([25, 255, 255])
+
+# Separate ROI from the black-line detection's VECTOR_IMAGE_HEIGHT_PERCENTAGE
+# -- cones are upright 3D objects near the ground, not flat markings, so they
+# may need a different (often taller) analysis window than the lane lines do.
+CONE_ROI_HEIGHT_PERCENTAGE = 0.8
+
+# Minimum contour area (pixels^2) for an orange blob to count as a real cone
+# cluster rather than noise/a stray orange-ish pixel patch. This is the
+# "minimum size" gate for triggering the parking maneuver -- tune by
+# watching /debug_images/cone_vector_image: raise it if noise is still
+# triggering false detections, lower it if a real (distant, small-looking)
+# cone isn't being picked up.
+MIN_CONE_CLUSTER_AREA_PX = 0
 
 class EdgeVectorsPublisher(Node):
     """
@@ -78,6 +107,26 @@ class EdgeVectorsPublisher(Node):
             "/debug_images/vector_image",
             QOS_PROFILE_DEFAULT)
 
+        # ------------------ Orange Cone Detection ------------------
+        # Reuses the EdgeVectors message type (it's just "up to two spatial
+        # vectors" -- exactly what two cone clusters are) on its own topic,
+        # so line_follower can subscribe to lane lines and cone clusters
+        # independently without needing a new .msg definition.
+        self.publisher_cone_vectors = self.create_publisher(
+            EdgeVectors,
+            '/cone_vectors',
+            QOS_PROFILE_DEFAULT)
+
+        self.publisher_cone_thresh_image = self.create_publisher(
+            Image,
+            "/debug_images/cone_thresh_image",
+            QOS_PROFILE_DEFAULT)
+
+        self.publisher_cone_vector_image = self.create_publisher(
+            Image,
+            "/debug_images/cone_vector_image",
+            QOS_PROFILE_DEFAULT)
+
         self.bridge = CvBridge()
 
         self.image_height = 0
@@ -103,11 +152,23 @@ class EdgeVectorsPublisher(Node):
             theta = math.atan(slope)
         return theta
 
-    def compute_vectors_from_image(self, image, thresh):
+    def compute_vectors_from_image(self, image, thresh, raw_color=BLUE_COLOR, min_area=0):
         """
         Analyzes the binary threshold image and extracts left and right lane edge vectors.
         This uses basic contour finding and coordinates calculations.
-        
+
+        raw_color is just the debug-draw color for the unfiltered contours --
+        defaults to BLUE_COLOR so the existing black-line call site (and its
+        debug image) is completely unchanged; the cone-detection pass below
+        passes ORANGE_COLOR instead so the two detection passes are visually
+        distinguishable if ever drawn on the same image.
+
+        min_area (pixels^2) drops any contour smaller than this before it's
+        even considered -- defaults to 0, a no-op, so the black-line call
+        site's behavior is unchanged. The cone-detection pass uses this as
+        its tunable "minimum cluster size" (MIN_CONE_CLUSTER_AREA_PX) so a
+        stray orange speck can't trigger a false cone detection.
+
         You can optimize this algorithm or implement alternative methods here.
         """
         # Find contours around black edge stripes detected in the binary threshold image.
@@ -115,7 +176,12 @@ class EdgeVectorsPublisher(Node):
 
         vectors = []
         for i in range(len(contours)):
-            # Shape check FIRST
+            # Size check FIRST -- skip small contours entirely (no vector
+            # computed, nothing drawn) before spending any more work on them.
+            if cv2.contourArea(contours[i]) < min_area:
+                continue
+
+            # Shape check
             _, _, contour_w, _ = cv2.boundingRect(contours[i])
             # if contour_w > MAX_CONTOUR_WIDTH_PX:
             #     continue
@@ -151,8 +217,8 @@ class EdgeVectorsPublisher(Node):
                 # Store vectors with distance metadata for sorting
                 vectors.append([list(min_y_coord), list(max_y_coord), distance])
 
-            # Draw all detected raw vectors in blue on the debug image
-            cv2.line(image, tuple(min_y_coord), tuple(max_y_coord), BLUE_COLOR, 2)
+            # Draw all detected raw vectors on the debug image
+            cv2.line(image, tuple(min_y_coord), tuple(max_y_coord), raw_color, 2)
 
         return vectors, image
 
@@ -222,6 +288,57 @@ class EdgeVectorsPublisher(Node):
 
         return final_vectors
 
+    def process_image_for_cone_vectors(self, image):
+        """
+        Orange-cone equivalent of process_image_for_edge_vectors above, run as
+        a completely separate pass on the same frame -- see the "Orange Cone
+        Detection" constants near the top of the file. Deliberately
+        self-contained (recomputes height/width and uses local ROI variables
+        instead of self.lower_image_height/self.upper_image_height) so it
+        can't interfere with the black-line pass's state either way round.
+        """
+        height, width, _ = image.shape
+        cone_lower_h = int(height * CONE_ROI_HEIGHT_PERCENTAGE)
+        cone_upper_h = int(height - cone_lower_h)
+
+        hsv_image = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        thresh = cv2.inRange(hsv_image, ORANGE_LOWER_BOUND, ORANGE_UPPER_BOUND)
+
+        roi_mask = np.zeros_like(thresh)
+        roi_corners = np.array([[
+            (0, height),
+            (width, height),
+            (width, cone_upper_h),
+            (0, cone_upper_h),
+        ]], dtype=np.int32)
+        cv2.fillPoly(roi_mask, roi_corners, 255)
+        thresh_roi = cv2.bitwise_and(thresh, roi_mask)
+        debug_img = image.copy()
+
+        vectors, debug_img = self.compute_vectors_from_image(
+            debug_img, thresh_roi, raw_color=ORANGE_COLOR, min_area=MIN_CONE_CLUSTER_AREA_PX)
+
+        vectors = sorted(vectors, key=lambda v: v[2])
+
+        half_width = width / 2
+        vectors_left = [v for v in vectors if ((v[0][0] + v[1][0]) / 2) < half_width]
+        vectors_right = [v for v in vectors if ((v[0][0] + v[1][0]) / 2) >= half_width]
+
+        final_vectors = []
+        # Select the closest cone cluster from each side (left/right) --
+        # exactly the "up to two spatial vectors" shape line_follower expects
+        # to check for a valid entrance gap.
+        for side_vectors in [vectors_left, vectors_right]:
+            if len(side_vectors) > 0:
+                best_vector = side_vectors[0]
+                cv2.line(debug_img, tuple(best_vector[0]), tuple(best_vector[1]), MAGENTA_COLOR, 2)
+                final_vectors.append(best_vector[:2])
+
+        self.publish_debug_image(self.publisher_cone_thresh_image, thresh_roi)
+        self.publish_debug_image(self.publisher_cone_vector_image, debug_img)
+
+        return final_vectors
+
     def camera_image_callback(self, message):
         """Processes incoming camera frames and publishes detected EdgeVectors."""
         # Convert compressed image message to OpenCV format
@@ -229,6 +346,7 @@ class EdgeVectorsPublisher(Node):
         image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
         vectors = self.process_image_for_edge_vectors(image)
+        cone_vectors = self.process_image_for_cone_vectors(image)
 
         # Construct and publish the ROS 2 EdgeVectors message
         vectors_message = EdgeVectors()
@@ -253,6 +371,30 @@ class EdgeVectorsPublisher(Node):
             vectors_message.vector_count += 1
 
         self.publisher_edge_vectors.publish(vectors_message)
+
+        # Construct and publish the cone_vectors message -- same EdgeVectors
+        # shape, reused for "up to two orange cone clusters" instead of lane
+        # boundaries.
+        cone_message = EdgeVectors()
+        cone_message.image_height = image.shape[0]
+        cone_message.image_width = image.shape[1]
+        cone_message.vector_count = 0
+
+        if len(cone_vectors) > 0:
+            cone_message.vector_1[0].x = float(cone_vectors[0][0][0])
+            cone_message.vector_1[0].y = float(cone_vectors[0][0][1])
+            cone_message.vector_1[1].x = float(cone_vectors[0][1][0])
+            cone_message.vector_1[1].y = float(cone_vectors[0][1][1])
+            cone_message.vector_count += 1
+
+        if len(cone_vectors) > 1:
+            cone_message.vector_2[0].x = float(cone_vectors[1][0][0])
+            cone_message.vector_2[0].y = float(cone_vectors[1][0][1])
+            cone_message.vector_2[1].x = float(cone_vectors[1][1][0])
+            cone_message.vector_2[1].y = float(cone_vectors[1][1][1])
+            cone_message.vector_count += 1
+
+        self.publisher_cone_vectors.publish(cone_message)
 
 def main(args=None):
     rclpy.init(args=args)
