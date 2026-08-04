@@ -46,7 +46,7 @@ class ObjectRecognizer(Node):
             '/sign_board_detection',
             10)
         
-        model_path = "/home/sathwik/best.pt"
+        model_path = "/home/navya/best.pt"
 
         self.model = YOLO(model_path)
         self.get_logger().info(f"Loaded YOLO model from {model_path}")
