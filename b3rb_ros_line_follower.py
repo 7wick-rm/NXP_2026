@@ -54,17 +54,17 @@ BUILDING_ID_PATTERN = re.compile(r'(FAKE_HOSPITAL_\d|HOSPITAL_\d|PATIENT_\d)')
 # straight until LIDAR says the cone ahead is close enough to stop.
 #
 # How long (s) to hold the sharp turn toward the cone's side.
-PARKING_TURN_DURATION_SEC = 4.0
+PARKING_TURN_DURATION_SEC = 8.0
 # Steering magnitude while turning -- deliberately firm/decisive, this is a
 # committed maneuver, not a gentle correction.
 PARKING_TURN_MAGNITUDE = 0.7
 # Speed throughout the maneuver -- deliberately slow, this is a precision
 # maneuver, not a cruise.
-PARKING_CENTER_SPEED = 0.5
+PARKING_CENTER_SPEED = 0.3
 # LIDAR front distance (m) at which the cone ahead is considered "reached" --
 # stop for good and report PARKED. Tune by watching how close the buggy
 # actually ends up to the cone before it decides it's arrived.
-PARKING_FRONT_STOP_DIST = 0.8
+PARKING_FRONT_STOP_DIST = 0.4
 
 # How many pixels to offset target_center_x by, in edge_vectors_callback,
 # while a sign-directed turn window is open.
@@ -106,16 +106,16 @@ AVOIDANCE_CAMERA_BLEND_WEIGHT = 0.2
 # distinct from SIDE_HALF_ANGLE above, which is used for general obstacle
 # avoidance. This is deliberately close to perpendicular (near 90 degrees),
 # since that's where something directly beside the buggy registers.
-EXTREME_SIDE_ANGLE_MIN = math.radians(80)
-EXTREME_SIDE_ANGLE_MAX = math.radians(100)
+EXTREME_SIDE_ANGLE_MIN = math.radians(88)
+EXTREME_SIDE_ANGLE_MAX = math.radians(92)
 
 # Distance (m) on the extreme side sector below which we consider "there's a
 # building right beside us". Tune based on how far your QR boards sit from
 # the road centerline.
-QR_SIDE_TRIGGER_DIST = 0.4
+QR_SIDE_TRIGGER_DIST = 2.5
 # How long (s) that closeness has to hold CONTINUOUSLY before we trust it and
 # actually stop+report -- filters out a single noisy/glancing reading.
-QR_SIDE_TRIGGER_DURATION_SEC = 0.6
+QR_SIDE_TRIGGER_DURATION_SEC = 2.4
 
 # ------------------ Protocol-Driven Stopping ------------------
 # Mission states where the buggy sits completely still because it's waiting
@@ -246,8 +246,8 @@ class LineFollower(Node):
 
         self.delivered_patients = set()
         
-        self.current_patient_letter = 'A'
-        self.current_patient_id = 'PATIENT_1'  
+        self.current_patient_letter = 'B'
+        self.current_patient_id = 'PATIENT_2'  
 
         self.current_hospital_letter = None
         self.assigned_hospital_id = None
@@ -650,15 +650,15 @@ class LineFollower(Node):
         """
         if self.parking_phase == 'TURNING':
             self.target_speed = PARKING_CENTER_SPEED
-            if time.time() - self.parking_phase_started_at > 2.2:
-                self.target_turn = self.parking_turn_direction * 350
+            if time.time() - self.parking_phase_started_at > 1.4:
+                self.target_turn = self.parking_turn_direction * 400
 
             if time.time() - self.parking_phase_started_at > PARKING_TURN_DURATION_SEC:
                 self.parking_phase = 'ENTERING'
                 self.get_logger().info("Sharp turn complete -- driving straight toward the cone.")
 
         elif self.parking_phase == 'ENTERING':
-            self.target_speed = PARKING_CENTER_SPEED
+            # self.target_speed = PARKING_CENTER_SPEED
             self.target_turn = 0.0
 
             if self.latest_min_front < PARKING_FRONT_STOP_DIST:

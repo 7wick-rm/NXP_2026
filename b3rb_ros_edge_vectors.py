@@ -28,7 +28,7 @@ PI = math.pi
 RED_COLOR = (0, 0, 255)
 BLUE_COLOR = (255, 0, 0)
 GREEN_COLOR = (0, 255, 0)
-ORANGE_COLOR = (0, 140, 255)   # BGR -- debug draw color for raw cone contours
+ORANGE_COLOR = (0, 69, 186)   # BGR -- debug draw color for raw cone contours
 MAGENTA_COLOR = (255, 0, 255)  # BGR -- debug draw color for the two selected cone clusters
 
 lower_bound = np.array([0, 0, 0])
@@ -59,7 +59,7 @@ VECTOR_MAGNITUDE_MINIMUM = 2.0
 # it (or tighten S/V mins) if background clutter (skin-tone-ish colors,
 # orange-tinted shadows, etc.) shows up as false cone detections.
 ORANGE_LOWER_BOUND = np.array([5, 120, 120])
-ORANGE_UPPER_BOUND = np.array([25, 255, 255])
+ORANGE_UPPER_BOUND = np.array([20, 255, 255])
 
 # Separate ROI from the black-line detection's VECTOR_IMAGE_HEIGHT_PERCENTAGE
 # -- cones are upright 3D objects near the ground, not flat markings, so they
